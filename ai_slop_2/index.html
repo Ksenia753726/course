@@ -1,0 +1,1050 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VAE · Нейросеть, которая придумывает лица</title>
+<meta name="description" content="Подробный разбор вариационного автоэнкодера на CelebA: архитектура, функция потерь, обучение и интерактивный редактор лиц на ползунках.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%238b5cf6'/%3E%3Cstop offset='1' stop-color='%2322d3ee'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Ctext x='32' y='43' font-family='monospace' font-size='28' font-weight='700' text-anchor='middle' fill='%2307080d'%3EV%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+<noscript><style>.reveal { opacity: 1 !important; transform: none !important; }</style></noscript>
+</head>
+<body>
+<div class="orbs" aria-hidden="true">
+  <span class="orb orb-1"></span>
+  <span class="orb orb-2"></span>
+  <span class="orb orb-3"></span>
+</div>
+
+<header class="nav" id="nav">
+  <div class="nav-inner">
+    <a class="brand" href="#top">
+      <span class="brand-mark">VAE</span>
+      <span class="brand-text">CelebA Lab</span>
+    </a>
+    <nav class="nav-links" aria-label="Разделы страницы">
+      <a href="#how">Принцип</a>
+      <a href="#arch">Архитектура</a>
+      <a href="#loss">Потери</a>
+      <a href="#train">Обучение</a>
+      <a href="#data">Датасет</a>
+      <a href="#editor">Редактор</a>
+      <a href="#latent">Латентное поле</a>
+      <a href="#code">Код</a>
+    </nav>
+    <a class="btn btn-sm btn-ghost nav-cta" href="#editor">Открыть демо</a>
+  </div>
+  <div class="nav-progress"><span id="navProgress"></span></div>
+</header>
+
+<main>
+  <section class="hero" id="top">
+    <div class="wrap hero-grid">
+      <div class="hero-copy reveal">
+        <div class="eyebrow"><span class="dot"></span> Учебный проект · PyTorch · CelebA</div>
+        <h1>Нейросеть, которая <span class="grad-text">придумывает лица</span></h1>
+        <p class="lead">
+          Вариационный автоэнкодер (VAE) сжимает фотографию 64×64 в 128 чисел,
+          а потом собирает из них новое лицо. Здесь — весь путь: от свёрток и
+          формулы потерь до ползунков, которые добавляют улыбку или очки.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#how">Разобраться, как это работает</a>
+          <a class="btn btn-ghost" href="#editor">Покрутить ползунки</a>
+        </div>
+        <dl class="stats">
+          <div><dt>Параметры</dt><dd>2,96 млн</dd></div>
+          <div><dt>Латент</dt><dd>128 чисел</dd></div>
+          <div><dt>Вход</dt><dd>64 × 64 px</dd></div>
+          <div><dt>Эпох</dt><dd>5</dd></div>
+        </dl>
+      </div>
+
+      <div class="hero-visual reveal">
+        <div class="canvas-card">
+          <div class="canvas-top">
+            <span class="mono">decode(z)</span>
+            <span class="tag">z ~ N(0, I)</span>
+          </div>
+          <div class="canvas-wrap hero-canvas-wrap">
+            <canvas id="heroFaces" aria-label="Сетка сгенерированных лиц"></canvas>
+          </div>
+          <div class="canvas-bottom">
+            <span>Случайный шум → 36 новых лиц</span>
+            <button class="btn btn-xs btn-ghost" id="regenFaces" type="button">↻ Новая выборка</button>
+          </div>
+        </div>
+        <p class="visual-note">
+          Настоящие выходы модели из <code>pr_1.py</code>: 36 сэмплов
+          <code>decode(z)</code>, где z ~ N(0, I). Обучение шло 5 эпох на CelebA,
+          поэтому лица мягкие, без резких деталей.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="how">
+    <div class="wrap">
+      <header class="section-head reveal">
+        <div class="eyebrow"><span class="dot"></span> Принцип</div>
+        <h2>Четыре шага от картинки до нового лица</h2>
+        <p class="lead">
+          VAE — это автоэнкодер, который учится не запоминать фотографии, а описывать
+          их распределение в компактном латентном пространстве. Внутри происходит
+          всего четыре вещи.
+        </p>
+      </header>
+
+      <div class="steps">
+        <article class="step reveal">
+          <div class="step-num">01 · ENCODER</div>
+          <h3>Сжимаем картинку</h3>
+          <p>Четыре свёртки с шагом 2 уменьшают изображение 3×64×64 до карты 256×4×4.
+             Разрешение падает вдвое, а число каналов растёт: от краёв к сложным деталям.</p>
+        </article>
+        <article class="step reveal">
+          <div class="step-num">02 · LATENT</div>
+          <h3>Получаем μ и log σ²</h3>
+          <p>Два линейных слоя превращают 4096 признаков в два вектора по 128 чисел:
+             среднее μ и логарифм дисперсии log σ². Это «координаты» лица и его разброс.</p>
+        </article>
+        <article class="step reveal">
+          <div class="step-num">03 · SAMPLE</div>
+          <h3>Добавляем шум</h3>
+          <p>z = μ + e<sup>log σ²/2</sup> · ε, где ε ~ N(0, I). Один и тот же вход даёт
+             немного разные z — сеть учится обобщать, а не запоминать.</p>
+        </article>
+        <article class="step reveal">
+          <div class="step-num">04 · DECODER</div>
+          <h3>Собираем обратно</h3>
+          <p>Четыре транспонированные свёртки разворачивают z в 3×64×64, а Sigmoid
+             держит пиксели в диапазоне [0, 1]. Получается реконструкция или новое лицо.</p>
+        </article>
+      </div>
+
+      <div class="callout reveal">
+        <div class="callout-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v3M12 18v3M4.2 7.5l2.6 1.5M17.2 15l2.6 1.5M4.2 16.5l2.6-1.5M17.2 9l2.6-1.5"/>
+            <circle cx="12" cy="12" r="4"/>
+          </svg>
+        </div>
+        <div>
+          <h3>Чем VAE отличается от обычного автоэнкодера</h3>
+          <p>
+            У классического автоэнкодера латентное пространство может быть «дырявым»:
+            между запомненными точками декодер выдаёт мусор. VAE добавляет шум и
+            KL-штраф, поэтому пространство получается плотным и гладким. Именно
+            поэтому можно взять случайный вектор и получить осмысленное лицо.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="arch">
+    <div class="wrap">
+      <header class="section-head reveal">
+        <div class="eyebrow"><span class="dot"></span> Архитектура</div>
+        <h2>Почти 3 миллиона параметров — по слоям</h2>
+        <p class="lead">
+          Слева кодировщик, в центре латентное пространство, справа декодер.
+          Нажимайте на блоки: под схемой появится описание, размерности и число
+          обучаемых параметров.
+        </p>
+      </header>
+
+      <div class="arch-shell reveal">
+        <div class="arch-columns" id="archColumns">
+          <div class="arch-panel" data-group="enc">
+            <div class="arch-panel-head">
+              <h3>Кодировщик</h3>
+              <span>3×64×64 → 4096</span>
+            </div>
+            <div class="arch-list" id="encList"></div>
+          </div>
+          <div class="arch-arrow" aria-hidden="true">→</div>
+          <div class="arch-panel" data-group="lat">
+            <div class="arch-panel-head">
+              <h3>Латент</h3>
+              <span>128 чисел</span>
+            </div>
+            <div class="arch-list" id="latList"></div>
+          </div>
+          <div class="arch-arrow" aria-hidden="true">→</div>
+          <div class="arch-panel" data-group="dec">
+            <div class="arch-panel-head">
+              <h3>Декодер</h3>
+              <span>128 → 3×64×64</span>
+            </div>
+            <div class="arch-list" id="decList"></div>
+          </div>
+        </div>
+
+        <div class="arch-detail" id="archDetail" aria-live="polite"></div>
+      </div>
+      <p class="hint">Всего обучаемых параметров: <b id="totalParams">—</b></p>
+    </div>
+  </section>
+
+  <section class="section" id="loss">
+    <div class="wrap">
+      <header class="section-head reveal">
+        <div class="eyebrow"><span class="dot"></span> Функция потерь</div>
+        <h2>Два требования, которые сеть тянет одновременно</h2>
+        <p class="lead">
+          VAE оптимизирует сумму двух слагаемых. Первое требует «собери картинку
+          обратно», второе — «не разбрасывай лица по всему пространству».
+        </p>
+      </header>
+
+      <div class="loss-grid">
+        <article class="card loss-card reveal">
+          <div class="loss-tag enc">L recon</div>
+          <h3>Ошибка восстановления</h3>
+          <p>
+            Сумма квадратов разницы между входом и выходом по всем каналам, высоте
+            и ширине. Заставляет декодер точно повторять исходное лицо.
+          </p>
+          <div class="formula">Σ<sub>пикс</sub> (x − x̂)²</div>
+        </article>
+        <article class="card loss-card reveal">
+          <div class="loss-tag lat">L KL</div>
+          <h3>KL-дивергенция</h3>
+          <p>
+            Штраф за то, что распределение латентов отличается от стандартного
+            нормального N(0, I). Делает пространство гладким и заполненным, чтобы
+            из случайного шума получалось лицо, а не мусор.
+          </p>
+          <div class="formula">−½ Σ<sub>j</sub> (1 + log σ²<sub>j</sub> − μ²<sub>j</sub> − σ²<sub>j</sub>)</div>
+        </article>
+      </div>
+
+      <div class="card formula-card reveal">
+        <div class="formula-label">Итоговая функция потерь из <code>VAELoss</code></div>
+        <div class="formula-big">
+          L = Σ<sub>пикс</sub>(x − x̂)² <span class="op">−</span> ½ Σ<sub>j</sub>(1 + log σ²<sub>j</sub> − μ²<sub>j</sub> − σ²<sub>j</sub>)
+        </div>
+        <p class="formula-note">
+          Обе суммы считаются по последним осям, а затем усредняются по батчу.
+          Поэтому значение loss в логах — это большое число (тысячи), а не доля
+          от единицы: ошибка складывается по 12 288 пикселям.
+        </p>
+      </div>
+
+      <div class="card beta-card reveal">
+        <div class="beta-head">
+          <div>
+            <h3>Мысленный эксперимент: вес KL</h3>
+            <p>В коде веса равны 1 : 1. Что изменится, если добавить множитель β?</p>
+          </div>
+          <div class="beta-value">β = <b id="betaVal">1.0</b></div>
+        </div>
+        <input type="range" id="betaRange" min="0" max="2" step="0.1" value="1" aria-label="Вес KL-дивергенции">
+        <div class="beta-bars">
+          <div class="beta-bar">
+            <span>Детализация</span>
+            <div class="beta-track"><div class="beta-fill fill-a" id="barA"></div></div>
+            <span class="beta-num" id="barANum">100%</span>
+          </div>
+          <div class="beta-bar">
+            <span>Гладкость</span>
+            <div class="beta-track"><div class="beta-fill fill-b" id="barB"></div></div>
+            <span class="beta-num" id="barBNum">35%</span>
+          </div>
+        </div>
+        <p class="beta-text" id="betaText">
+          Баланс из статьи: сеть достаточно точно восстанавливает лица, а латентное
+          пространство остаётся непрерывным.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="train">
+    <div class="wrap">
+      <header class="section-head reveal">
+        <div class="eyebrow"><span class="dot"></span> Обучение</div>
+        <h2>Как проходит тренировка</h2>
+        <p class="lead">
+          Скрипт <code>pr_1.py</code> читает папку CelebA, считает loss, обновляет
+          веса Adam-ом и сохраняет состояние модели в файл. Ниже — реальные
+          гиперпараметры из кода.
+        </p>
+      </header>
+
+      <div class="train-grid">
+        <div class="params reveal">
+          <div class="param"><span>Эпохи</span><b>5</b></div>
+          <div class="param"><span>Батч</span><b>512</b></div>
+          <div class="param"><span>Оптимизатор</span><b>Adam</b></div>
+          <div class="param"><span>Learning rate</span><b>5e−4</b></div>
+          <div class="param"><span>Размер входа</span><b>64 × 64</b></div>
+          <div class="param"><span>Латент</span><b>128</b></div>
+          <div class="param"><span>Функция потерь</span><b>VAELoss</b></div>
+          <div class="param"><span>Устройство</span><b>cuda / cpu</b></div>
+        </div>
+
+        <div class="card curve-card reveal">
+          <div class="curve-head">
+            <h3>Кривая потерь</h3>
+            <span class="mono">схематично</span>
+          </div>
+          <div class="curve-wrap"><canvas id="lossCurve" aria-label="Схематичная кривая потерь"></canvas></div>
+          <p class="curve-note">
+            В коде <code>loss_mean</code> — экспоненциальное среднее: оно сглаживает
+            скачки между батчами и показывает общий тренд в прогресс-баре.
+          </p>
+        </div>
+      </div>
+
+      <div class="train-notes reveal">
+        <div class="note">
+          <h4>Сохранение</h4>
+          <p><code>torch.save(model.state_dict(), 'model_vae_celeba.tar')</code> —
+             сохраняются только веса. Архитектуру нужно описать в коде заново.</p>
+        </div>
+        <div class="note">
+          <h4>Восстановление</h4>
+          <p>В <code>test_1.py</code> модель создаётся с тем же <code>hidden_dim=128</code>
+             и загружает веса через <code>load_state_dict</code>.</p>
+        </div>
+        <div class="note">
+          <h4>Данные</h4>
+          <p>Обучение идёт по всем изображениям папки, а статистика атрибутов
+             считается по первым 15 000 лицам — так быстрее и достаточно точно.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="data">
+    <div class="wrap">
+      <header class="section-head reveal">
+        <div class="eyebrow"><span class="dot"></span> Датасет</div>
+        <h2>Настоящие лица CelebA — и что с ними делает модель</h2>
+        <p class="lead">
+          Страница собрана из вашего локального датасета: 202 599 выровненных
+          фотографий знаменитостей и таблица из 40 атрибутов. Ниже — реальные кадры
+          из папки <code>img_align_celeba</code> и их реконструкции, которые выдаёт
+          декодер после 5 эпох обучения.
+        </p>
+      </header>
+
+      <div class="dataset-stats reveal">
+        <div><b>202 599</b><span>фотографий</span></div>
+        <div><b>40</b><span>атрибутов</span></div>
+        <div><b>178 × 218</b><span>размер файлов</span></div>
+        <div><b>64 × 64</b><span>вход модели</span></div>
+      </div>
+
+      <div class="gallery reveal" id="gallery" aria-label="Реальные фотографии из CelebA"></div>
+
+      <div class="dataset-row">
+        <div class="card path-card reveal">
+          <h3>Где лежат данные</h3>
+          <p>Датасет уже скачан и подключён к проекту:</p>
+          <pre class="tree" id="datasetPath">data/celeba</pre>
+          <p class="path-note">
+            Скрипты ищут его по относительному пути <code>.\data\celeba</code>,
+            а <code>prepare_assets.py</code> — по абсолютному пути, который вы ему передадите.
+          </p>
+        </div>
+        <div class="card path-card reveal">
+          <h3>Как сделаны картинки сайта</h3>
+          <p>
+            <code>prepare_assets.py</code> загружает <code>model_vae_celeba.tar</code>,
+            кодирует 15 000 лиц, считает направления атрибутов и выгружает веса
+            декодера в <code>assets/decoder.js</code>.
+          </p>
+          <p class="path-note">
+            Поэтому редактор и карта латентного поля считают лицо той же моделью —
+            прямо в браузере, без Python и без интернета.
+          </p>
+        </div>
+      </div>
+
+      <div class="compare-head reveal">
+        <h3>Оригинал → реконструкция</h3>
+        <p>
+          Слева настоящее фото, справа то, что вернул декодер. Модель сжимает лицо
+          до 128 чисел, поэтому детали теряются, а иногда меняются выражение и
+          черты: это честный результат 5 эпох, а не ретушь.
+        </p>
+      </div>
+      <div class="compare-grid reveal" id="compareGrid"></div>
+    </div>
+  </section>
+
+  <section class="section" id="editor">
+    <div class="wrap">
+      <header class="section-head reveal">
+        <div class="eyebrow"><span class="dot"></span> Интерактив</div>
+        <h2>Редактор лиц на ползунках</h2>
+        <p class="lead">
+          Та же логика, что в <code>test_1.py</code>: находим в латентном пространстве
+          направление каждого признака и добавляем его к вектору лица. Ползунок от −3
+          до +3 — вес добавки, ноль — исходное лицо. Декодер работает прямо на этой
+          странице: в браузер выгружены веса обученной модели.
+        </p>
+      </header>
+
+      <div class="editor-grid">
+        <div class="card face-card reveal">
+          <div class="face-head">
+            <span class="badge real" id="faceSource">Реконструкция (z = μ)</span>
+            <span class="mono" id="faceCounter">Лицо 1 / 32</span>
+          </div>
+          <div class="face-canvas-wrap" id="faceWrap">
+            <canvas id="editorFace" aria-label="Портрет, который меняется от ползунков"></canvas>
+          </div>
+          <div class="face-attrs" id="faceAttrs" aria-live="polite"></div>
+          <div class="face-controls">
+            <button class="btn btn-ghost" id="prevFace" type="button">← Назад</button>
+            <button class="btn btn-primary" id="resetSliders" type="button">Сброс</button>
+            <button class="btn btn-ghost" id="nextFace" type="button">Вперёд →</button>
+            <button class="btn btn-ghost btn-wide" id="toggleOriginal" type="button">Оригинал</button>
+          </div>
+          <p class="face-note" id="faceNote">
+            Реальное фото закодировано в μ и восстановлено декодером. Ползунки
+            двигают z по выученным направлениям. После 5 эпох обучения декодер
+            даёт мягкую картинку 64×64 — это нормальный результат.
+          </p>
+        </div>
+
+        <div class="card sliders-card reveal">
+          <div class="sliders-head">
+            <h3>Атрибуты CelebA</h3>
+            <span class="mono">−3 … +3</span>
+          </div>
+          <div id="sliders" class="sliders"></div>
+          <p class="sliders-note">
+            В модели 40 атрибутов. Здесь оставлены восемь самых наглядных — ровно
+            те, что перечислены в <code>target_features</code>. Направления
+            посчитаны по 15 000 реальным лицам CelebA.
+          </p>
+        </div>
+      </div>
+
+      <div class="card explain-card reveal">
+        <h3>Как считается направление признака</h3>
+        <div class="explain-grid">
+          <div class="explain-step">
+            <span>1</span>
+            <p>Кодируем 15 000 лиц и берём <b>μ</b> — средний вектор каждого лица
+               без добавления шума.</p>
+          </div>
+          <div class="explain-step">
+            <span>2</span>
+            <p>Для признака <i>f</i> считаем среднее векторов «признак есть» минус
+               среднее «признака нет».</p>
+          </div>
+          <div class="explain-step">
+            <span>3</span>
+            <p>Получаем направление <i>v<sub>f</sub></i>. Новое лицо:
+               <code>decode(z + Σ w<sub>f</sub> · v<sub>f</sub>)</code>.</p>
+          </div>
+        </div>
+        <div class="formula">
+          v<sub>f</sub> = mean(z | f = 1) − mean(z | f = 0)
+        </div>
+        <p class="explain-note">
+          Это простой и очень наглядный способ редактирования: направления не
+          идеально ортогональны, поэтому «Мужской пол» может слегка менять форму
+          лица, а «Улыбка» — щёки. Именно так устроен <code>test_1.py</code>, и
+          именно это делает декодер на этой странице.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="latent">
+    <div class="wrap">
+      <header class="section-head reveal">
+        <div class="eyebrow"><span class="dot"></span> Латентное пространство</div>
+        <h2>Плавные переходы вместо переключений</h2>
+        <p class="lead">
+          Потяните точку: карта собрана из 81 настоящего выхода декодера. Соседние
+          координаты дают похожие лица — именно это свойство превращает VAE из
+          архиватора в генеративную модель. Пространство 128-мерное, здесь показан
+          его срез по двум выученным направлениям.
+        </p>
+      </header>
+
+      <div class="latent-grid">
+        <div class="card latent-card reveal">
+          <div class="latent-map-wrap"><canvas id="latentMap" aria-label="Карта латентного пространства"></canvas></div>
+          <div class="latent-legend">
+            <span><i class="lg lg-1"></i> выходы декодера</span>
+            <span><i class="lg lg-2"></i> выбранная точка</span>
+            <span class="latent-tip">перетащите точку</span>
+          </div>
+        </div>
+
+        <div class="card latent-preview reveal">
+          <div class="face-canvas-wrap small"><canvas id="latentFace" aria-label="Лицо в выбранной точке"></canvas></div>
+          <div class="latent-readout">
+            <div><span class="mono">пол</span><b id="lx">0.0</b></div>
+            <div><span class="mono">улыбка</span><b id="ly">0.0</b></div>
+          </div>
+          <div class="latent-buttons">
+            <button class="btn btn-sm btn-ghost" id="randomPoint" type="button">Случайная точка</button>
+            <button class="btn btn-sm btn-ghost" id="centerPoint" type="button">В центр</button>
+          </div>
+          <p class="latent-note">
+            Вправо — более «мужское» лицо, влево — более «женское», вверх — улыбка,
+            вниз — серьёзное выражение. Оси не заданы вручную: это направления,
+            которые модель выучила сама.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="code">
+    <div class="wrap">
+      <header class="section-head reveal">
+        <div class="eyebrow"><span class="dot"></span> Исходники</div>
+        <h2>Весь код целиком</h2>
+        <p class="lead">
+          Два файла: обучение модели и интерактивный редактор. Можно переключать
+          вкладки, копировать и скачивать.
+        </p>
+      </header>
+
+      <div class="card code-card reveal">
+        <div class="code-head">
+          <button class="tab active" data-src="train" type="button">pr_1.py</button>
+          <button class="tab" data-src="edit" type="button">test_1.py</button>
+          <div class="code-actions">
+            <button class="btn btn-xs btn-ghost" id="copyCode" type="button">Копировать</button>
+            <a class="btn btn-xs btn-ghost" id="downloadCode" href="pr_1.py" download>Скачать</a>
+          </div>
+        </div>
+        <div class="code-body" id="codeBody"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="run">
+    <div class="wrap">
+      <header class="section-head reveal">
+        <div class="eyebrow"><span class="dot"></span> Запуск</div>
+        <h2>Повторить у себя</h2>
+        <p class="lead">
+          Нужны Python, PyTorch и датасет CelebA. Обучение на CPU тоже возможно,
+          но заметно медленнее.
+        </p>
+      </header>
+
+      <div class="run-grid">
+        <div class="card run-card reveal">
+          <h3><span>1</span> Структура папок</h3>
+          <pre class="tree">data/
+└── celeba/
+    ├── img_align_celeba/
+    │   ├── 000001.jpg
+    │   └── ...
+    └── list_attr_celeba.csv</pre>
+          <p>
+            Скрипты ищут данные по относительному пути <code>.\data\celeba</code>.
+            Если папка лежит в другом месте, передайте её абсолютный путь.
+          </p>
+        </div>
+        <div class="card run-card reveal">
+          <h3><span>2</span> Зависимости</h3>
+          <pre class="tree">pip install torch torchvision
+pip install matplotlib tqdm pillow</pre>
+          <p>Для GPU установите сборку PyTorch под свою версию CUDA.</p>
+        </div>
+        <div class="card run-card reveal">
+          <h3><span>3</span> Обучение и демо</h3>
+          <pre class="tree">python pr_1.py
+python test_1.py
+python prepare_assets.py --ckpt ... --data ...</pre>
+          <p>
+            Первый скрипт создаст <code>model_vae_celeba.tar</code>, второй его
+            прочитает, третий соберёт картинки и веса для этого сайта.
+          </p>
+        </div>
+      </div>
+
+      <div class="callout soft reveal">
+        <div class="callout-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 16v-4M12 8h.01"/>
+            <circle cx="12" cy="12" r="9"/>
+          </svg>
+        </div>
+        <div>
+          <h3>Если что-то не запускается</h3>
+          <p>
+            Проверьте, что файл атрибутов называется <code>list_attr_celeba.txt</code>
+            или <code>list_attr_celeba.csv</code>, а картинки лежат в
+            <code>img_align_celeba</code>. Ошибка загрузки весов почти всегда означает,
+            что <code>hidden_dim</code> при создании модели не совпадает с сохранённым.
+          </p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="footer">
+  <div class="wrap footer-inner">
+    <div>
+      <div class="brand footer-brand">
+        <span class="brand-mark">VAE</span>
+        <span class="brand-text">CelebA Lab</span>
+      </div>
+      <p>Учебный разбор вариационного автоэнкодера по файлам <code>pr_1.py</code> и <code>test_1.py</code>.</p>
+    </div>
+    <div class="footer-meta">
+      <span>PyTorch · CelebA · 64×64</span>
+      <span>Лица — выход обученной модели и реальные фото CelebA</span>
+    </div>
+  </div>
+</footer>
+
+<script type="text/plain" id="src-train">import os
+
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.utils.data as data
+import torchvision
+import torchvision.transforms.v2 as tfs_v2
+from torch import optim
+from tqdm import tqdm
+
+
+class ConvVAE_CelebA(nn.Module):
+    def __init__(self, hidden_dim=128):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+
+        # Вход: (B, 3, 64, 64) -> Выход: (B, 256, 4, 4)
+        self.encoder = nn.Sequential(
+            nn.Conv2d(3, 32, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(32),
+
+            nn.Conv2d(32, 64, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(64),
+
+            nn.Conv2d(64, 128, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(128),
+
+            nn.Conv2d(128, 256, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(256),
+            nn.Flatten()
+        )
+
+        self.h_mean = nn.Linear(256 * 4 * 4, self.hidden_dim)
+        self.h_log_var = nn.Linear(256 * 4 * 4, self.hidden_dim)
+
+        self.decoder_input = nn.Linear(self.hidden_dim, 256 * 4 * 4)
+
+        # Вход: (B, 256, 4, 4) -> Выход: (B, 3, 64, 64)
+        self.decoder = nn.Sequential(
+            nn.ConvTranspose2d(256, 128, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(128),
+
+            nn.ConvTranspose2d(128, 64, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(64),
+
+            nn.ConvTranspose2d(64, 32, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(32),
+
+            nn.ConvTranspose2d(32, 3, kernel_size=4, stride=2, padding=1),
+            nn.Sigmoid()
+        )
+
+    def decode(self, h):
+        x = self.decoder_input(h)
+        x = x.view(-1, 256, 4, 4)
+        return self.decoder(x)
+
+    def forward(self, x):
+        enc = self.encoder(x)
+
+        h_mean = self.h_mean(enc)
+        h_log_var = self.h_log_var(enc)
+
+        noise = torch.randn_like(h_mean)
+        h = noise * torch.exp(h_log_var / 2) + h_mean
+        x_recon = self.decode(h)
+
+        return x_recon, h, h_mean, h_log_var
+
+
+class VAELoss(nn.Module):
+    def forward(self, x, y, h_mean, h_log_var):
+        # Суммируем ошибку по каналам, высоте и ширине (dim=[1, 2, 3])
+        img_loss = torch.sum(torch.square(x - y), dim=[1, 2, 3])
+        kl_loss = -0.5 * torch.sum(1 + h_log_var - torch.square(h_mean) - torch.exp(h_log_var), dim=-1)
+        return torch.mean(img_loss + kl_loss)
+
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+print(device)
+hidden_dim = 128
+model = ConvVAE_CelebA(hidden_dim=hidden_dim).to(device)
+
+# Для CelebA убираем .ravel() и приводим картинки к размеру 64x64
+transforms = tfs_v2.Compose([
+    tfs_v2.ToImage(),
+    tfs_v2.Resize((64, 64)),
+    tfs_v2.ToDtype(dtype=torch.float32, scale=True)
+])
+
+# Загрузка датасета CelebA
+d_train = torchvision.datasets.ImageFolder(r'.\data\celeba', transform=transforms)
+train_data = data.DataLoader(d_train, batch_size=512, shuffle=True, num_workers=0)
+
+optimizer = optim.Adam(params=model.parameters(), lr=0.0005)
+loss_func = VAELoss()
+
+epochs = 5
+model.train()
+
+for _e in range(epochs):
+    loss_mean = 0
+    lm_count = 0
+
+    train_tqdm = tqdm(train_data, leave=True)
+    for x_train, _ in train_tqdm:
+        x_train = x_train.to(device)
+        predict, _, h_mean, h_log_var = model(x_train)
+        loss = loss_func(predict, x_train, h_mean, h_log_var)
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+        lm_count += 1
+        loss_mean = 1 / lm_count * loss.item() + (1 - 1 / lm_count) * loss_mean
+        train_tqdm.set_description(f"Epoch [{_e+1}/{epochs}], loss_mean={loss_mean:.3f}")
+
+torch.save(model.state_dict(), 'model_vae_celeba.tar')
+
+# Генерация новых лиц из случайного нормального шума
+model.eval()
+n = 5
+total = 2 * n + 1
+
+plt.figure(figsize=(total, total))
+
+with torch.no_grad():
+    # Генерируем случайные векторы в скрытом пространстве размерности hidden_dim
+    random_h = torch.randn(total * total, hidden_dim, device=device)
+    generated_imgs = model.decode(random_h).cpu()
+
+for idx in range(total * total):
+    ax = plt.subplot(total, total, idx + 1)
+    # Переставляем оси из (C, H, W) в (H, W, C) для отображения в matplotlib
+    dec_img = generated_imgs[idx].permute(1, 2, 0).numpy()
+
+    plt.imshow(dec_img)
+    ax.get_xaxis().set_visible(False)
+    ax.get_yaxis().set_visible(False)
+
+plt.tight_layout()
+plt.show()
+</script>
+<script type="text/plain" id="src-edit">import os
+import matplotlib.pyplot as plt
+from matplotlib.widgets import Button, Slider
+import torch
+import torch.nn as nn
+import torch.utils.data as data
+import torchvision.transforms.v2 as tfs_v2
+from PIL import Image
+from tqdm import tqdm
+
+
+# 1. Архитектура модели
+class ConvVAE_CelebA(nn.Module):
+    def __init__(self, hidden_dim=128):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+
+        self.encoder = nn.Sequential(
+            nn.Conv2d(3, 32, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(32),
+
+            nn.Conv2d(32, 64, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(64),
+
+            nn.Conv2d(64, 128, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(128),
+
+            nn.Conv2d(128, 256, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(256),
+            nn.Flatten()
+        )
+
+        self.h_mean = nn.Linear(256 * 4 * 4, self.hidden_dim)
+        self.h_log_var = nn.Linear(256 * 4 * 4, self.hidden_dim)
+
+        self.decoder_input = nn.Linear(self.hidden_dim, 256 * 4 * 4)
+
+        self.decoder = nn.Sequential(
+            nn.ConvTranspose2d(256, 128, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(128),
+
+            nn.ConvTranspose2d(128, 64, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(64),
+
+            nn.ConvTranspose2d(64, 32, kernel_size=4, stride=2, padding=1),
+            nn.ELU(inplace=True),
+            nn.BatchNorm2d(32),
+
+            nn.ConvTranspose2d(32, 3, kernel_size=4, stride=2, padding=1),
+            nn.Sigmoid()
+        )
+
+    def decode(self, h):
+        x = self.decoder_input(h)
+        x = x.view(-1, 256, 4, 4)
+        return self.decoder(x)
+
+    def forward(self, x):
+        enc = self.encoder(x)
+        h_mean = self.h_mean(enc)
+        h_log_var = self.h_log_var(enc)
+
+        noise = torch.randn_like(h_mean)
+        h = noise * torch.exp(h_log_var / 2) + h_mean
+        x_recon = self.decode(h)
+        return x_recon, h, h_mean, h_log_var
+
+
+# 2. Датасет для сопоставления картинок и атрибутов
+class CelebAWithAttrs(data.Dataset):
+    def __init__(self, root_dir, transform=None, max_samples=15000):
+        self.transform = transform
+        self.samples = []
+
+        txt_path = os.path.join(root_dir, 'list_attr_celeba.txt')
+        csv_path = os.path.join(root_dir, 'list_attr_celeba.csv')
+        attr_file = txt_path if os.path.exists(txt_path) else csv_path
+
+        if not os.path.exists(attr_file):
+            raise FileNotFoundError(f"Файл атрибутов не найден в {root_dir}")
+
+        img_dir = os.path.join(root_dir, 'img_align_celeba')
+        if not os.path.exists(img_dir):
+            nested = os.path.join(img_dir, 'img_align_celeba')
+            img_dir = nested if os.path.exists(nested) else root_dir
+
+        with open(attr_file, 'r') as f:
+            if attr_file.endswith('.csv'):
+                first_line = f.readline().strip()
+                header = first_line.replace(',', ' ').split()
+                first_col = header.pop(0) if header[0].lower() in ['image_id', 'img_id'] else None
+                self.attr_names = header
+            else:
+                _ = f.readline()  # Пропускаем первую строку с количеством фото
+                second_line = f.readline().strip()
+                self.attr_names = second_line.split()
+
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                parts = line.replace(',', ' ').split()
+                img_name = parts.pop(0)
+                img_path = os.path.join(img_dir, img_name)
+
+                if os.path.exists(img_path):
+                    vals = [1.0 if int(v) == 1 else 0.0 for v in parts]
+                    self.samples.append((img_path, torch.tensor(vals, dtype=torch.float32)))
+
+                if len(self.samples) >= max_samples:
+                    break
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        img_path, attrs = self.samples[idx]
+        img = Image.open(img_path).convert('RGB')
+        if self.transform:
+            img = self.transform(img)
+        return img, attrs
+
+
+# 3. Загрузка модели
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+hidden_dim = 128
+model = ConvVAE_CelebA(hidden_dim=hidden_dim).to(device)
+
+weights = torch.load('model_vae_celeba.tar', map_location=device)
+model.load_state_dict(weights)
+model.eval()
+
+# 4. Расчет векторов признаков (разность средних: есть признак минус нет признака)
+transforms = tfs_v2.Compose([
+    tfs_v2.ToImage(),
+    tfs_v2.Resize((64, 64)),
+    tfs_v2.ToDtype(dtype=torch.float32, scale=True)
+])
+
+dataset = CelebAWithAttrs(r'.\data\celeba', transform=transforms, max_samples=15000)
+loader = data.DataLoader(dataset, batch_size=512, shuffle=False, num_workers=0)
+
+latent_vectors = []
+all_attrs = []
+
+with torch.no_grad():
+    for x_batch, y_batch in tqdm(loader, desc="Вычисление векторов признаков"):
+        x_batch = x_batch.to(device)
+        enc = model.encoder(x_batch)
+        h_mean = model.h_mean(enc)
+        latent_vectors.append(h_mean.cpu())
+        all_attrs.append(y_batch)
+
+H = torch.cat(latent_vectors, dim=0)
+A = torch.cat(all_attrs, dim=0)
+
+# Выбираем самые наглядные признаки для ползунков (можно вписать любые из 40 атрибутов CelebA)
+target_features = [
+    'Smiling',        # Улыбка
+    'Male',           # Пол (мужской/женский)
+    'Eyeglasses',     # Очки
+    'Blond_Hair',     # Светлые волосы
+    'Young',          # Возраст
+    'Pale_Skin',      # Тон кожи / освещение
+    'Heavy_Makeup',   # Макияж
+    'Mustache'        # Усы
+]
+
+feature_vectors = {}
+for feat in target_features:
+    if feat in dataset.attr_names:
+        idx = dataset.attr_names.index(feat)
+        pos_mask = A[:, idx] == 1.0
+        neg_mask = A[:, idx] == 0.0
+
+        # Разность средних векторов
+        vec = H[pos_mask].mean(dim=0) - H[neg_mask].mean(dim=0)
+        feature_vectors[feat] = vec.to(device)
+
+# 5. Набор лиц для перелистывания (первые 30 реальных лиц из датасета + 20 случайных)
+num_real = 30
+num_random = 20
+torch.manual_seed(42)
+
+real_latents = H[:num_real].to(device)
+random_latents = torch.randn(num_random, hidden_dim, device=device)
+gallery_latents = torch.cat([real_latents, random_latents], dim=0)
+
+current_idx = 0
+
+# 6. Создание интерактивного окна Matplotlib
+fig = plt.figure(figsize=(10, 6))
+plt.subplots_adjust(left=0.05, right=0.52, top=0.88, bottom=0.18)
+
+ax_img = fig.add_subplot(111)
+ax_img.axis('off')
+
+with torch.no_grad():
+    init_img = model.decode(gallery_latents[current_idx:current_idx + 1])[0].permute(1, 2, 0).cpu().numpy()
+
+img_display = ax_img.imshow(init_img)
+title_text = ax_img.set_title(f"Лицо №1 из {len(gallery_latents)} (Реальное из датасета)", fontsize=12)
+
+# Создаем ползунки справа от картинки
+sliders = {}
+slider_height = 0.04
+start_y = 0.82
+step_y = 0.08
+
+for i, feat in enumerate(feature_vectors.keys()):
+    ax_slider = plt.axes([0.62, start_y - i * step_y, 0.32, slider_height])
+    slider = Slider(
+        ax=ax_slider,
+        label=feat,
+        valmin=-3.0,
+        valmax=3.0,
+        valinit=0.0,
+        valstep=0.1
+    )
+    sliders[feat] = slider
+
+
+# Функция перерисовки лица при движении любого ползунка или смене фото
+def update_image(val=None):
+    base_h = gallery_latents[current_idx:current_idx + 1].clone()
+
+    for feat, slider in sliders.items():
+        if slider.val != 0.0:
+            base_h = base_h + slider.val * feature_vectors[feat]
+
+    with torch.no_grad():
+        new_img = model.decode(base_h)[0].permute(1, 2, 0).cpu().numpy()
+
+    img_display.set_data(new_img)
+
+    source_type = "Реальное из датасета" if current_idx < num_real else "Сгенерированное (шум)"
+    title_text.set_text(f"Лицо №{current_idx + 1} из {len(gallery_latents)} ({source_type})")
+    fig.canvas.draw_idle()
+
+
+for slider in sliders.values():
+    slider.on_changed(update_image)
+
+# Кнопки перелистывания и сброса под картинкой
+ax_prev = plt.axes([0.08, 0.06, 0.12, 0.06])
+ax_reset = plt.axes([0.22, 0.06, 0.14, 0.06])
+ax_next = plt.axes([0.38, 0.06, 0.12, 0.06])
+
+btn_prev = Button(ax_prev, '← Назад')
+btn_reset = Button(ax_reset, 'Сброс')
+btn_next = Button(ax_next, 'Вперед →')
+
+
+def prev_face(event):
+    global current_idx
+    current_idx = (current_idx - 1) % len(gallery_latents)
+    update_image()
+
+
+def next_face(event):
+    global current_idx
+    current_idx = (current_idx + 1) % len(gallery_latents)
+    update_image()
+
+
+def reset_sliders(event):
+    for slider in sliders.values():
+        slider.reset()
+    update_image()
+
+
+btn_prev.on_clicked(prev_face)
+btn_next.on_clicked(next_face)
+btn_reset.on_clicked(reset_sliders)
+
+plt.show()
+</script>
+<script src="assets/data.js"></script>
+<script src="assets/decoder.js"></script>
+<script src="assets/vae.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
